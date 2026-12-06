@@ -10,10 +10,8 @@ from .utils import (
 )
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography import exceptions as cryptography_exceptions
-from eth_account import Account as EthereumAccount
-from eth_account.messages import defunct_hash_message, encode_defunct
-from eth_keys import keys as EthereumKeys, exceptions as eth_keys_exceptions
-from eth_keys.constants import SECPK1_N
+from . import ethereum
+from .secp256k1 import N as SECPK1_N, private_key_to_public_key
 import json
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
@@ -105,17 +103,17 @@ class EcdsaPublicKey(PublicKeyInterface):
             signature = bytes.fromhex(signature)
 
         if self._mode == EcdsaModes.SECP256K1_KECCAK_256_ETHEREUM:
-            message_hash = defunct_hash_message(message)
-            try:
-                signature_bytes_standard = _to_standard_signature_bytes(
-                    signature)
-                signature_obj = EthereumKeys.Signature(
-                    signature_bytes=signature_bytes_standard)
-                obtained_public_value = signature_obj.recover_public_key_from_msg_hash(
-                    message_hash).to_bytes()
-                if obtained_public_value != self._public_bytes:
-                    raise eth_keys_exceptions.BadSignature
-            except (ValueError, eth_keys_exceptions.BadSignature):
+            message_hash = ethereum.defunct_hash_message(message)
+            signature_bytes_standard = _to_standard_signature_bytes(signature)
+            if len(signature_bytes_standard) != 65:
+                raise InvalidSignatureError
+            obtained_public_value = ethereum.recover_public_key(
+                message_hash,
+                signature_bytes_standard[64],
+                big_endian_to_int(signature_bytes_standard[:32]),
+                big_endian_to_int(signature_bytes_standard[32:64]),
+            )
+            if obtained_public_value != self._public_bytes:
                 raise InvalidSignatureError
 
         else:
@@ -228,9 +226,7 @@ class EcdsaPrivateKey(PrivateKeyInterface):
 
     def get_ethereum_account(self, password: str = None):
         password = password if password is not None else ''
-        # eth-account >= 0.6 no longer accepts int keys; the canonical
-        # 32-byte form is accepted by both supported lines.
-        return EthereumAccount.encrypt(
+        return ethereum.encrypt_keystore(
             self._private_value.to_bytes(32, 'big'), password)
 
     def sign(self, message) -> bytes:
@@ -241,13 +237,8 @@ class EcdsaPrivateKey(PrivateKeyInterface):
             raise ValueError
 
         if self._mode == EcdsaModes.SECP256K1_KECCAK_256_ETHEREUM:
-            # Public-API signing path, identical output on eth-account
-            # 0.5.x and >= 0.6 (deterministic RFC 6979 signatures).
-            signed = EthereumAccount.sign_message(
-                encode_defunct(primitive=message),
-                private_key=self._private_key_object.to_bytes(),
-            )
-            signature = bytes(signed.signature)
+            # Deterministic (RFC 6979) personal_sign signature, v in {27, 28}.
+            signature = ethereum.sign_message(self._private_key_object, message)
 
         else:
             hash_function = '_'.join(self._mode.split('_')[1:]).lower()
@@ -267,7 +258,7 @@ class EcdsaPrivateKey(PrivateKeyInterface):
         if self._key_format == EcdsaFormats.ETHEREUM_JSON:
             if not isinstance(key, dict):
                 key = json.loads(key)
-            private_value = bytes(EthereumAccount.decrypt(key, password))
+            private_value = ethereum.decrypt_keystore(key, password)
             self._private_value = big_endian_to_int(private_value)
         elif self._key_format == EcdsaFormats.RAW_VALUE:
             if isinstance(key, bytes):
@@ -293,11 +284,10 @@ class EcdsaPrivateKey(PrivateKeyInterface):
         if type(self._private_value) is not int or not 1 <= self._private_value < SECPK1_N:
             raise ValueError('Private scalar must be in the secp256k1 range [1, n).')
         if self._mode == EcdsaModes.SECP256K1_KECCAK_256_ETHEREUM:
-            # Canonical 32-byte form: eth_keys rejects shorter values, and
-            # generated/loaded values may legitimately have leading zeros.
-            self._private_key_object = EthereumKeys.PrivateKey(
-                self._private_value.to_bytes(32, 'big'))
-            public_bytes = self._private_key_object.public_key.to_bytes()
+            # Canonical 32-byte form: generated/loaded values may legitimately
+            # have leading zeros.
+            self._private_key_object = self._private_value.to_bytes(32, 'big')
+            public_bytes = private_key_to_public_key(self._private_key_object)
             self._public_key_object = EcdsaPublicKey(
                 key=public_bytes,
                 mode=self._mode,

@@ -15,8 +15,7 @@ Coverage:
   invalid modes, unsupported raw values.
 
 Requirements: the package itself plus its declared dependencies
-(cryptography, eth-account) + pycryptodome (used by digsig.hashing for
-keccak) + pytest. Works across the whole supported cryptography range.
+(cryptography, pycryptodome for keccak) + pytest. Works across the whole supported cryptography range.
 """
 import base64
 import datetime
@@ -29,8 +28,11 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa as rsa_module
 from cryptography.x509.oid import NameOID
-from eth_account import Account
-from eth_keys.constants import SECPK1_N
+import os
+from types import SimpleNamespace
+
+from digsig import ethereum
+from digsig.secp256k1 import N as SECPK1_N
 
 from digsig import __version__
 from digsig.ecdsa import EcdsaFormats, EcdsaModes, EcdsaPrivateKey, EcdsaPublicKey
@@ -39,11 +41,27 @@ from digsig.hashing import HashFunctions, hash_message
 from digsig.rsa import RsaFormats, RsaModes, RsaPrivateKey, RsaPublicKey
 
 MSG = b"digsig test message"
+
+
+class Account:
+    """Random Ethereum account and keystore, built with digsig.ethereum."""
+
+    @staticmethod
+    def create():
+        while True:
+            key = os.urandom(32)
+            if 0 < int.from_bytes(key, "big") < SECPK1_N:
+                return SimpleNamespace(
+                    key=key, address=ethereum.private_key_to_address(key))
+
+    @staticmethod
+    def encrypt(key, password):
+        return ethereum.encrypt_keystore(key, password)
 TAMPERED = b"digsig TAMPERED message"
 
 
 def test_version():
-    assert __version__ == "2.2610.0"
+    assert __version__ == "2.2612.0"
 
 
 # ------------------------------------------------------------------ hashing
@@ -392,8 +410,7 @@ def test_ecdsa_load_raw_bytes_without_key_format():
 
 def test_get_ethereum_account_roundtrip():
     # get_ethereum_account() exports an ETHEREUM_JSON keystore that must
-    # reload to the same key. Supported on both eth-account lines (0.5.x
-    # and >= 0.6): the key is exported as canonical 32-byte bytes.
+    # reload to the same key; the key is exported as canonical 32 bytes.
     key = EcdsaPrivateKey(mode=EcdsaModes.SECP256K1_KECCAK_256_ETHEREUM)
     keystore = key.get_ethereum_account("digsig-test-password")
     reloaded = EcdsaPrivateKey(
@@ -407,7 +424,7 @@ def test_get_ethereum_account_roundtrip():
         == key.public_key.ethereum_address
     )
     # The default password ('') is valid too; when reloading, '' must be
-    # passed explicitly (None reaches Account.decrypt and raises TypeError).
+    # passed explicitly (None raises TypeError when decrypting).
     keystore_nopw = key.get_ethereum_account()
     reloaded_nopw = EcdsaPrivateKey(
         mode=EcdsaModes.SECP256K1_KECCAK_256_ETHEREUM,
